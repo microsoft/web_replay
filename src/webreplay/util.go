@@ -85,6 +85,14 @@ func IsSubdomain(root string, sub string) bool {
 	return err == nil && matched
 }
 
+func NormalizeArchiveHost(host string) string {
+	if strings.Contains(host, ".safeframe.googlesyndication.com") ||
+		strings.Contains(host, ".googlevideo.com") {
+		return strings.SplitN(host, ".", 2)[1]
+	}
+	return host
+}
+
 func ExcludeRequest(req *http.Request, websites []string) bool {
 	for _, website := range websites {
 		domain := website
