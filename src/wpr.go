@@ -90,6 +90,7 @@ type ReplayCommand struct {
 	cmd    cli.Command
 
 	// Custom flags for replay.
+	enableRealProxy                      bool
 	rulesFile                            string
 	serveResponseInChronologicalSequence bool
 	quietMode                            bool
@@ -308,6 +309,11 @@ func (r *RecordCommand) Flags() []cli.Flag {
 
 func (r *ReplayCommand) Flags() []cli.Flag {
 	return append(r.common.Flags(),
+		&cli.BoolFlag{
+			Name:        "enable_real_proxy",
+			Usage:       "With --http_proxy_port, forward excluded domains and domains absent from all replay archives to the live internet",
+			Destination: &r.enableRealProxy,
+		},
 		&cli.StringFlag{
 			Name:        "rules_file",
 			Value:       "",
@@ -386,7 +392,8 @@ func (r *RootCACommand) Flags() []cli.Flag {
 }
 
 func startServers(startTime time.Time, tlsconfig *tls.Config,
-	httpHandler, httpsHandler http.Handler, common *CommonConfig, ma *webreplay.MultipleArchive) {
+	httpHandler, httpsHandler http.Handler, common *CommonConfig, ma *webreplay.MultipleArchive,
+	excludesList string, enableRealProxy bool) {
 	type Server struct {
 		Scheme string
 		Host   string
@@ -501,9 +508,22 @@ func startServers(startTime time.Time, tlsconfig *tls.Config,
 	}
 
 	if common.httpProxyPort > -1 {
+		var domains map[string]struct{}
+
+		if enableRealProxy {
+			log.Printf("Enabling real proxy")
+			domains = archiveDomains(ma)
+		}
+
+		excludes := strings.Split(excludesList, " ")
+
+		shouldReplayFunc := func(addr string) bool {
+			return shouldReplay(addr, domains, excludes)
+		}
+
 		for _, host := range hosts {
 			go func() {
-				startProxyServer(host, common, <-httpPortForProxy, <-httpsPortForProxy)
+				startProxyServer(host, common, <-httpPortForProxy, <-httpsPortForProxy, shouldReplayFunc)
 			}()
 		}
 	}
@@ -517,7 +537,46 @@ type NilLogger struct{}
 
 func (l NilLogger) Printf(format string, v ...interface{}) {}
 
-func startProxyServer(host string, common *CommonConfig, httpPort int, httpsPort int) {
+func domainFromAddress(addr string) string {
+	if hostname, _, err := net.SplitHostPort(addr); err == nil {
+		return strings.ToLower(hostname)
+	}
+	return strings.ToLower(strings.TrimSuffix(strings.TrimPrefix(addr, "["), "]"))
+}
+
+func archiveDomains(ma *webreplay.MultipleArchive) map[string]struct{} {
+	if ma == nil {
+		return nil
+	}
+
+	domains := make(map[string]struct{})
+
+	for _, archive := range ma.Archives {
+		for archivedHost := range archive.Requests {
+			domains[domainFromAddress(archivedHost)] = struct{}{}
+		}
+	}
+
+	return domains
+}
+
+func shouldReplay(addr string, domains map[string]struct{}, excludesList []string) bool {
+	if domains == nil {
+		return true
+	}
+
+	hostname := domainFromAddress(addr)
+	req := &http.Request{URL: &url.URL{Host: hostname}}
+
+	if webreplay.ExcludeRequest(req, excludesList) {
+		return false
+	}
+
+	_, found := domains[webreplay.NormalizeArchiveHost(hostname)]
+	return found
+}
+
+func startProxyServer(host string, common *CommonConfig, httpPort int, httpsPort int, shouldReplay func(string) bool) {
 	proxy := goproxy.NewProxyHttpServer()
 
 	proxy.Verbose = false
@@ -539,30 +598,30 @@ func startProxyServer(host string, common *CommonConfig, httpPort int, httpsPort
 		KeepAlive: 30 * time.Second,
 	}
 
+	httpAddr := net.JoinHostPort(host, strconv.Itoa(httpPort))
+	httpsAddr := net.JoinHostPort(host, strconv.Itoa(httpsPort))
+
 	// HTTP dialer
 	proxy.Tr = http.DefaultTransport.(*http.Transport).Clone()
 	proxy.Tr.DialContext =
 		func(ctx context.Context, network, addr string) (net.Conn, error) {
-			return dialer.DialContext(
-				ctx,
-				network,
-				net.JoinHostPort(
-					host,
-					strconv.Itoa(httpPort),
-				),
-			)
+			if shouldReplay(addr) {
+				addr = httpAddr
+			} else {
+				log.Printf("Serve[PROXY] %v", addr)
+			}
+			return dialer.DialContext(ctx, network, addr)
 		}
 
 	// HTTPS dialer
 	proxy.ConnectDial =
 		func(network string, addr string) (net.Conn, error) {
-			return dialer.Dial(
-				network,
-				net.JoinHostPort(
-					host,
-					strconv.Itoa(httpsPort),
-				),
-			)
+			if shouldReplay(addr) {
+				addr = httpsAddr
+			} else {
+				log.Printf("Serve[PROXY] %v", addr)
+			}
+			return dialer.Dial(network, addr)
 		}
 
 	err = http.Serve(ln, proxy)
@@ -699,7 +758,7 @@ func (r *RecordCommand) Run(c *cli.Context) error {
 		os.Exit(1)
 	}
 
-	startServers(startTime, tlsconfig, httpHandler, httpsHandler, &r.common, nil)
+	startServers(startTime, tlsconfig, httpHandler, httpsHandler, &r.common, nil, "", false)
 
 	return nil
 }
@@ -872,7 +931,7 @@ func (r *ReplayCommand) Run(c *cli.Context) error {
 		os.Exit(1)
 	}
 
-	startServers(startTime, tlsconfig, httpHandler, httpsHandler, &r.common, ma)
+	startServers(startTime, tlsconfig, httpHandler, httpsHandler, &r.common, ma, r.excludesList, r.enableRealProxy)
 
 	return nil
 }
